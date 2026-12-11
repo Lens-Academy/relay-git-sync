@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pycrdt import Map
 
+import private_content
 from models import (
     OperationType,
     SyncOperation,
@@ -706,7 +707,8 @@ class SyncEngine:
         # Get local file hash
         try:
             with open(full_path, "rb") as f:
-                local_content = f.read()
+                # A sealed private video compares as what it seals
+                local_content = private_content.plain(full_path, f.read())
             local_hash = hashlib.sha256(local_content).hexdigest()
             return local_hash != remote_hash
         except Exception as e:

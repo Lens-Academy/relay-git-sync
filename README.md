@@ -113,6 +113,13 @@ prefix = ""  # Optional: subdirectory within repo
 
 The system will automatically create repositories and configure remotes on startup.
 
+### Private video transcripts
+
+A Markdown file whose frontmatter may read as `private: true`, in any folder, is never written to git in the
+clear: git sync writes its title, channel, `private: true` and `sealed: v1`, then the whole file encrypted with
+`PRIVATE_VIDEO_KEY` (32 bytes, base64). The word timings beside it (`<name>.timestamps.json`) are sealed with it.
+It errs towards sealing; see `private_content.py`. The Lens platform holds the same key and opens them; the Relay
+keeps the originals. Without the key only the frontmatter is written.
 
 ### Running the Server
 
