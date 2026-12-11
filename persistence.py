@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 
 import git
 
+import private_content
 from authorship import (
     MAX_AUTHORS,
     AuthorTracker,
@@ -206,6 +207,8 @@ class PersistenceManager:
         # Backoff for retrying pushes of clean-but-ahead repos, keyed by
         # repo_key: (consecutive_failures, earliest_next_retry_timestamp)
         self._push_retry_backoff: Dict[str, tuple] = {}
+        # Repos whose private videos were sealed on disk this run (private_content.py)
+        self._sealed_repos: set = set()
 
         # Initialize git connector configuration first to get known hosts
         config_path = git_config_file or os.path.join(self.data_dir, "git_connectors.toml")
@@ -645,6 +648,7 @@ class PersistenceManager:
             git_repo = self.git_repos[repo_key]
             if git_repo.remotes:
                 self._pull_from_remote(repo_key, git_repo)
+            self._seal_private_videos(repo_key, git_repo)
 
         except git.InvalidGitRepositoryError:
             # Repository doesn't exist locally, check if we should clone from remote
@@ -661,6 +665,7 @@ class PersistenceManager:
                         connector.url, folder_path, branch=connector.branch
                     )
                     print(f"Successfully cloned repository to {folder_path}")
+                    self._seal_private_videos(repo_key, self.git_repos[repo_key])
                     return self.git_repos[repo_key]
                 except Exception as e:
                     logger.warning(f"Failed to clone repository {connector.url}: {e}")
@@ -692,6 +697,20 @@ class PersistenceManager:
                 print(f"Created initial git commit for folder {folder_id} in relay {relay_id}")
 
         return self.git_repos[repo_key]
+
+    def _seal_private_videos(self, repo_key: str, git_repo: git.Repo) -> None:
+        """Once a run, when a repo is first opened: seal the private videos
+        written in the clear before git sync sealed them; the next commit
+        takes them (private_content.py)."""
+        if repo_key in self._sealed_repos:
+            return
+        self._sealed_repos.add(repo_key)
+        try:
+            sealed = private_content.seal_tree(git_repo.working_tree_dir)
+            if sealed:
+                logger.info(f"Sealed {sealed} private video file(s) in {git_repo.working_tree_dir}")
+        except Exception as e:
+            logger.error(f"Could not seal the private videos in {git_repo.working_tree_dir}: {e}")
 
     def configure_git_remote(
         self, relay_id: str, folder_id: str, remote_url: str, remote_name: str = "origin"
@@ -804,8 +823,9 @@ class PersistenceManager:
                     if git_repo.remotes:
                         self._pull_from_remote(repo_key, git_repo)
 
-                    # Add all changes using safe git operation
-                    self._safe_git_operation(lambda: git_repo.git.add(A=True))
+                    # Add all changes using safe git operation, private videos
+                    # sealed first (private_content.py)
+                    self._safe_git_operation(lambda: self._seal_and_stage(git_repo))
 
                     # Create commit message, naming who changed the staged files
                     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -859,6 +879,20 @@ class PersistenceManager:
                 logger.error(f"Git commit traceback: {traceback.format_exc()}")
 
         return committed_any
+
+    @staticmethod
+    def _seal_and_stage(git_repo: git.Repo) -> None:
+        """Stage everything, after sealing what changed since the last commit
+        that is private and in the clear: a transcript moved in, the timings
+        beside a transcript (private_content.seal_tree). Must run under
+        git_lock."""
+        try:
+            diff = git_repo.git.diff("HEAD", "--name-only", "--no-renames", "-z")
+            changed = [p for p in diff.split("\0") if p] + git_repo.untracked_files
+        except git.exc.GitCommandError:
+            changed = None  # no HEAD yet: look at every file
+        private_content.seal_tree(git_repo.working_tree_dir, changed)
+        git_repo.git.add(A=True)
 
     def _write_author_commits(
         self,
@@ -1454,9 +1488,11 @@ class PersistenceManager:
             logger.warning(f"Cannot write file to {full_path}: path exists as directory")
             raise ValueError(f"Cannot write file: {full_path} exists as directory")
 
-        # Write content to file
+        # Write content to file; a private video's transcript sealed
+        # (private_content.py)
+        content = private_content.text_for_git(full_path, content or "")
         with open(full_path, "w", encoding="utf-8") as f:
-            f.write(content or "")
+            f.write(content)
 
         # Update local state using S3RN resource
         self.update_local_file_state(document_resource, path, file_hash)
@@ -1487,9 +1523,11 @@ class PersistenceManager:
             logger.warning(f"Cannot write file to {full_path}: path exists as directory")
             raise ValueError(f"Cannot write file: {full_path} exists as directory")
 
-        # Write binary content to file
+        # Write binary content to file; a private video's word timings sealed
+        # (private_content.py)
+        content = private_content.bytes_for_git(full_path, content or b"")
         with open(full_path, "wb") as f:
-            f.write(content or b"")
+            f.write(content)
 
         # Update local state using S3RN resource
         self.update_local_file_state(document_resource, path, file_hash)
