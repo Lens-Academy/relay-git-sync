@@ -3,8 +3,6 @@
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-from pycrdt import Doc, Map
-
 from models import OperationType
 from persistence import PersistenceManager
 from s3rn import S3RemoteDocument, S3RemoteFolder
@@ -29,23 +27,18 @@ def test_process_document_change_refreshes_filemeta_for_unknown_document(tmp_pat
     persistence.local_file_state[relay_id] = {}
     persistence._build_resource_index(relay_id)
 
-    stale_doc = Doc()
-
-    folder_doc = Doc()
-    filemeta = folder_doc.get("filemeta_v0", type=Map)
-    filemeta[document_path] = {"id": document_id, "type": "document"}
+    filemeta = {document_path: {"id": document_id, "type": "document"}}
 
     relay_client = Mock()
 
-    def get_doc_object(resource):
+    def fetch_folder_filemeta(resource):
         if isinstance(resource, S3RemoteFolder) and resource.folder_id == stale_folder_id:
-            return stale_doc
+            return None  # no filemeta_v0 (any more)
         if isinstance(resource, S3RemoteFolder) and resource.folder_id == folder_id:
-            return folder_doc
+            return dict(filemeta)
         raise AssertionError(f"Unexpected folder fetch: {resource!r}")
 
-    relay_client.get_doc_object.side_effect = get_doc_object
-    relay_client._map_to_dict.side_effect = lambda value: dict(value)
+    relay_client.fetch_folder_filemeta.side_effect = fetch_folder_filemeta
     relay_client.fetch_document_content.return_value = content
 
     engine = SyncEngine(

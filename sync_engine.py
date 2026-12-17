@@ -3,13 +3,12 @@
 import hashlib
 import logging
 import os
+import stat
 import threading
 import time
 import traceback
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
-
-from pycrdt import Map
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import private_content
 from models import (
@@ -50,6 +49,11 @@ class SyncEngine:
         # (relay_id, doc_id) -> monotonic time until which sweeps skip fetching
         self._missing_docs: Dict[Tuple[str, str], float] = {}
         self._missing_docs_lock = threading.Lock()
+        # (relay_id, folder_id) -> {path: (entry, stat signature, export
+        # hash)} for the paths a folder sync found or left right on disk (see
+        # _settled_paths). In memory only: after a restart each folder's
+        # first sync checks every path.
+        self._applied_filemeta: Dict[Tuple[str, str], Dict[str, tuple]] = {}
         # Every exported content doc passes through the author tracker
         self.relay_client.doc_observer = self.persistence_manager.authorship.observe
 
@@ -71,19 +75,15 @@ class SyncEngine:
             if resource_id in self.persistence_manager.filemeta_folders.get(relay_id, {}):
                 # This is a folder - fetch filemeta and process
                 folder_resource = S3RemoteFolder(relay_id, resource_id)
-                doc = self.relay_client.get_doc_object(folder_resource)
+                filemeta_dict = self.relay_client.fetch_folder_filemeta(folder_resource)
 
-                if "filemeta_v0" not in doc.keys():
+                if filemeta_dict is None:
                     return SyncResult(
                         resource=None,
                         operations=[],
                         success=False,
                         error=f"Resource {resource_id} expected to be folder but missing filemeta_v0",
                     )
-
-                # Extract filemeta from Y.Doc
-                filemeta_content = doc.get("filemeta_v0", type=Map)
-                filemeta_dict = self.relay_client._map_to_dict(filemeta_content)
 
                 print(f"Resource {resource_id} is a folder with filemeta_v0")
 
@@ -228,9 +228,18 @@ class SyncEngine:
                 # Reconcile sweep: re-check every doc, cached misses included.
                 self._clear_missing_docs(relay_id)
 
-            # Get document structure
-            doc, parsed_content = self.relay_client.get_document_structure(resource)
-            print(f"Document {resource} keys: {doc.keys()}")
+            if isinstance(resource, S3RemoteFolder):
+                # Only the file list is needed: fetching just that avoids
+                # decoding the whole folder doc (see fetch_folder_filemeta).
+                filemeta_dict = self.relay_client.fetch_folder_filemeta(resource)
+                if filemeta_dict is None:
+                    parsed_content = {"type": "unknown"}
+                else:
+                    parsed_content = {"type": "folder", "filemeta": filemeta_dict}
+            else:
+                # Get document structure
+                doc, parsed_content = self.relay_client.get_document_structure(resource)
+                print(f"Document {resource} keys: {doc.keys()}")
 
             operations = []
 
@@ -337,16 +346,14 @@ class SyncEngine:
         for folder_id in folder_ids:
             try:
                 folder_resource = S3RemoteFolder(relay_id, folder_id)
-                doc = self.relay_client.get_doc_object(folder_resource)
+                filemeta_dict = self.relay_client.fetch_folder_filemeta(folder_resource)
 
-                if "filemeta_v0" not in doc.keys():
+                if filemeta_dict is None:
                     logger.warning(
                         f"Cannot refresh filemeta for folder {folder_id}: missing filemeta_v0"
                     )
                     continue
 
-                filemeta_content = doc.get("filemeta_v0", type=Map)
-                filemeta_dict = self.relay_client._map_to_dict(filemeta_content)
                 self.persistence_manager.filemeta_folders[relay_id][folder_id] = filemeta_dict
                 refreshed_any = True
             except Exception as e:
@@ -455,6 +462,22 @@ class SyncEngine:
             try:
                 operations = []
                 diff_log = []
+                applied_key = (relay_id, folder_uuid)
+                # Dropped until this sync completes: if it fails part way,
+                # the next one checks every path.
+                applied = self._applied_filemeta.pop(applied_key, {})
+                skip = (
+                    set()
+                    if force
+                    else self._settled_paths(relay_id, folder_resource, applied, new_filemeta)
+                )
+                # Taken before any file is checked: a file that changes after
+                # this (a git pull, a write) has another signature next time.
+                before = {
+                    path: self._disk_state(relay_id, folder_resource, path, metadata)
+                    for path, metadata in new_filemeta.items()
+                    if path not in skip
+                }
 
                 # Phase 1: Process folder operations first (renames/moves affect files)
                 print(f"Phase 1: Processing folder operations for {folder_uuid}")
@@ -466,6 +489,7 @@ class SyncEngine:
                     operations,
                     [SyncType.FOLDER],
                     force,
+                    skip,
                 )
 
                 # Wait for folder operations to complete
@@ -483,7 +507,14 @@ class SyncEngine:
                     SyncType.FILE,
                 ]
                 self.sync_by_type(
-                    relay_id, folder_resource, new_filemeta, diff_log, operations, file_sync_types, force
+                    relay_id,
+                    folder_resource,
+                    new_filemeta,
+                    diff_log,
+                    operations,
+                    file_sync_types,
+                    force,
+                    skip,
                 )
 
                 # Phase 3: Handle deletions after creates/renames complete
@@ -512,12 +543,135 @@ class SyncEngine:
                     for log_entry in diff_log:
                         print(f"  {log_entry}")
 
+                self._applied_filemeta[applied_key] = self._verified_paths(
+                    relay_id, folder_resource, new_filemeta, applied, skip, before, operations
+                )
+
                 return operations
 
             except Exception as e:
                 logger.error(f"Error syncing folder {folder_uuid}: {e}")
                 logger.error(f"Folder sync traceback: {traceback.format_exc()}")
                 return []
+
+    def _local_path(
+        self, relay_id: str, folder_resource: S3RemoteFolder, path: str
+    ) -> Optional[str]:
+        folder_uuid = S3RN.get_folder_id(folder_resource)
+        folder_path = self.persistence_manager.get_folder_path_with_prefix(relay_id, folder_uuid)
+        try:
+            return self.persistence_manager._sanitize_path(path, folder_path)
+        except ValueError:
+            return None  # apply_remote_state reports it, as before
+
+    def _disk_state(
+        self, relay_id: str, folder_resource: S3RemoteFolder, path: str, metadata: Dict
+    ) -> Tuple[Optional[tuple], Optional[str]]:
+        """(stat signature of the path's file, our last export hash of its doc)."""
+        doc_id = metadata.get("id") if isinstance(metadata, dict) else None
+        exported = self.persistence_manager.document_hashes.get(relay_id, {}).get(doc_id)
+        return (
+            self._stat_signature(self._local_path(relay_id, folder_resource, path)),
+            exported,
+        )
+
+    @staticmethod
+    def _stat_signature(full_path: Optional[str]) -> Optional[tuple]:
+        """What a file on disk looks like without reading it: any rewrite,
+        truncation, git checkout or re-clone changes it. None if missing."""
+        if full_path is None:
+            return None
+        try:
+            st = os.stat(full_path)
+        except OSError:
+            return None
+        if stat.S_ISDIR(st.st_mode):
+            return ("dir",)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def _settled_paths(
+        self,
+        relay_id: str,
+        folder_resource: S3RemoteFolder,
+        applied: Dict[str, tuple],
+        new_filemeta: Dict,
+    ) -> Set[str]:
+        """Paths an ordinary (not forced) folder sync can leave alone.
+
+        Checking a path that needs nothing reads and hashes its local file:
+        about 15 s for the thousands of Lens Edu files (December 2026), every
+        time any file in the folder was added, moved or deleted. A path is
+        settled when an earlier sync of this folder found its file right (a
+        NOOP, see _verified_paths), its entry is the same as then, its file
+        is untouched since (same stat signature: no write, pull or checkout),
+        there is still a hash to trust for it (a blob's hash in the entry, or
+        the hash of our own last export of the doc), and that export hash is
+        the one the file was found to match (a doc's own webhook can export
+        it elsewhere and move the hash on). For such a path
+        apply_remote_state would return a NOOP again.
+
+        The entry is compared with what that sync saw, not with the stored
+        file list: refreshing it for an unknown doc takes in changes nothing
+        has applied yet. A doc's own text changes reach us through its own
+        webhook, and the forced reconcile sweep still checks every path.
+        """
+        if not applied:
+            return set()
+        exported = self.persistence_manager.document_hashes.get(relay_id, {})
+        settled = set()
+        for path, metadata in new_filemeta.items():
+            record = applied.get(path)
+            if record is None or not isinstance(metadata, dict) or record[0] != metadata:
+                continue
+            if not (
+                metadata.get("type") == "folder"
+                or metadata.get("hash")
+                or metadata.get("id") in exported
+            ):
+                continue  # never exported by us: fetch it once, as before
+            signature, export_hash = self._disk_state(relay_id, folder_resource, path, metadata)
+            if signature is not None and (signature, export_hash) == record[1:]:
+                settled.add(path)
+        return settled
+
+    def _verified_paths(
+        self,
+        relay_id: str,
+        folder_resource: S3RemoteFolder,
+        new_filemeta: Dict,
+        applied: Dict[str, tuple],
+        skip: Set[str],
+        before: Dict[str, Tuple[Optional[tuple], Optional[str]]],
+        operations: List[SyncOperation],
+    ) -> Dict[str, tuple]:
+        """The paths this sync left known-right on disk, for _settled_paths.
+
+        Skipped paths keep their record. A file this sync checked and found
+        right (a NOOP) is recorded with its state taken before the check.
+        A directory that exists counts once its operation succeeded. A file
+        this sync wrote, moved or failed on is not recorded: the next sync
+        checks it once more and records it then.
+        """
+        ops_by_path: Dict[str, List[SyncOperation]] = {}
+        for op in operations:
+            ops_by_path.setdefault(op.path, []).append(op)
+        verified = {}
+        for path, metadata in new_filemeta.items():
+            if path in skip:
+                verified[path] = applied[path]
+                continue
+            ops = ops_by_path.get(path)
+            if not ops or any(op.error or not op.completed for op in ops):
+                continue
+            if isinstance(metadata, dict) and metadata.get("type") == "folder":
+                state = self._disk_state(relay_id, folder_resource, path, metadata)
+                if state[0] == ("dir",):
+                    verified[path] = (metadata, *state)
+            elif all(op.type == OperationType.NOOP for op in ops):
+                state = before.get(path)
+                if state is not None and state[0] is not None:
+                    verified[path] = (metadata, *state)
+        return verified
 
     def sync_by_type(
         self,
@@ -528,9 +682,13 @@ class SyncEngine:
         operations: List[SyncOperation],
         sync_types: List[SyncType],
         force: bool = False,
+        skip: Optional[Set[str]] = None,
     ):
-        """Process remote changes for specific file types."""
+        """Process remote changes for specific file types, leaving out the
+        paths in skip (see _settled_paths)."""
         for path, metadata in filemeta.items():
+            if skip and path in skip:
+                continue
             if isinstance(metadata, dict) and "id" in metadata:
                 file_type = self.get_file_type(path, metadata)
                 if file_type in sync_types:
