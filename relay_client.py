@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import logging
+import time
 import traceback
 import requests
 import json
@@ -22,6 +23,12 @@ class RelayFetchError(Exception):
 class RelayClient:
     """Wrapper around Y-Sweet DocumentManager with authentication handling"""
 
+    # After a relay answers that it has no /d/<doc>/filemeta route, folder file
+    # lists come from as-update for this long before the route is tried again
+    # (so a relay upgraded after us is picked up without a restart).
+    FILEMETA_ROUTE_RETRY_SECONDS = 600
+    FILEMETA_TIMEOUT = (5, 20)  # connect, read: the answer is small; fall back sooner
+
     def __init__(self, relay_server_url: str, relay_server_api_key: Optional[str] = None):
         self.relay_server_url = relay_server_url
         self.relay_server_api_key = relay_server_api_key
@@ -35,6 +42,91 @@ class RelayClient:
         # Optional callback(relay_id, doc_id, doc) for every content doc
         # fetched for export; used to attribute changes (see authorship.py).
         self.doc_observer = None
+        # time.monotonic() before which the filemeta route is not tried (0:
+        # try it). Set when the relay turns out not to have the route.
+        self._filemeta_route_retry_at = 0.0
+
+    def fetch_folder_filemeta(self, resource: S3RemoteFolder) -> Optional[dict]:
+        """A folder doc's file list (its filemeta_v0 map) as a dict, or None if
+        the doc has no filemeta_v0.
+
+        Asks the relay's GET /d/<doc>/filemeta, which reads the map from the
+        relay's in-memory doc and answers JSON. The other way, as-update,
+        downloads the whole folder doc and decodes it here: about 100 s for
+        Lens Edu in December 2026, on the one worker every sync waits on.
+        That way is still used when the route fails or the relay has none, so
+        the relay never has to be upgraded first.
+        """
+        started = time.monotonic()
+        if started >= self._filemeta_route_retry_at:
+            try:
+                found, filemeta = self._get_filemeta_from_route(resource)
+                if found:
+                    self._log_filemeta_fetch(resource, filemeta, started, "filemeta route")
+                    return filemeta
+            except Exception as e:
+                logger.warning(
+                    f"Filemeta route failed for {resource}, downloading the whole folder doc: {e}"
+                )
+        doc = self.get_doc_object(resource)
+        filemeta = None
+        if "filemeta_v0" in doc.keys():
+            # Empty is no list, as on the route (see _get_filemeta_from_route).
+            filemeta = self._map_to_dict(doc.get("filemeta_v0", type=Map)) or None
+        self._log_filemeta_fetch(resource, filemeta, started, "whole folder doc")
+        return filemeta
+
+    @staticmethod
+    def _log_filemeta_fetch(resource, filemeta, started: float, way: str):
+        """One line per folder file list, so prod logs show what it costs."""
+        entries = "no filemeta_v0" if filemeta is None else f"{len(filemeta)} entries"
+        logger.info(
+            f"Folder file list for {resource}: {entries} in "
+            f"{time.monotonic() - started:.2f}s ({way})"
+        )
+
+    def _get_filemeta_from_route(self, resource: S3RemoteFolder) -> tuple[bool, Optional[dict]]:
+        """(True, filemeta or None) when the route answered; (False, None)
+        when the relay has no such route. Raises on any other failure."""
+        compound_doc_id = S3RN.get_compound_document_id(resource)
+        base = self.relay_server_url.rstrip("/")
+        # A ys:// connection string (as DocumentManager takes) means http.
+        if base.startswith("yss://"):
+            base = "https://" + base[len("yss://") :]
+        elif base.startswith("ys://"):
+            base = "http://" + base[len("ys://") :]
+        url = f"{base}/d/{compound_doc_id}/filemeta"
+        headers = {}
+        if self.relay_server_api_key:
+            headers["Authorization"] = f"Bearer {self.relay_server_api_key}"
+        response = requests.get(url, headers=headers, timeout=self.FILEMETA_TIMEOUT)
+
+        if response.status_code == 404:
+            # The route's own "not a folder" answer is JSON; any other 404
+            # (axum's empty one) means a relay without the route.
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("error") == "not_a_folder":
+                return True, None
+            self._filemeta_route_retry_at = time.monotonic() + self.FILEMETA_ROUTE_RETRY_SECONDS
+            logger.warning(
+                "Relay has no /d/<doc>/filemeta route; downloading whole folder docs "
+                f"for the next {self.FILEMETA_ROUTE_RETRY_SECONDS}s"
+            )
+            return False, None
+
+        response.raise_for_status()
+        filemeta = response.json().get("filemeta_v0")
+        if not isinstance(filemeta, dict):
+            raise ValueError("filemeta route answered without a filemeta_v0 object")
+        if not filemeta:
+            # An empty list would make the folder sync delete every local
+            # file. The whole-doc path saw no filemeta_v0 for a doc with no
+            # entries, so neither do we.
+            return True, None
+        return True, filemeta
 
     def _notify_doc_observer(self, resource: S3RNType, doc: Doc):
         """Hand a fetched doc to the observer. Attribution is best effort and

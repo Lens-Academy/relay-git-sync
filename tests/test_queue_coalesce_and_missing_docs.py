@@ -237,10 +237,7 @@ class TestMissingDocCache(EngineHarness):
         assert self.relay_client.fetch_document_content.call_count == 1
 
         self.relay_client.fetch_document_content.return_value = CONTENT
-        self.relay_client.get_document_structure.return_value = (
-            MagicMock(),
-            {"type": "folder", "filemeta": dict(self.filemeta)},
-        )
+        self.relay_client.fetch_folder_filemeta.return_value = dict(self.filemeta)
         result = self.engine.process_sync_request(
             SyncRequest(resource=self.folder, timestamp=T0, force=True)
         )
