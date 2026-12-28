@@ -181,7 +181,7 @@ The server provides both webhook endpoints for Relay Server integration and publ
 **OpenAPI Specification:** See [`openapi.yaml`](./openapi.yaml) for complete API documentation with request/response schemas, authentication details, and examples.
 
 **Key Endpoints:**
-- `GET /health` - Health check (public)  
+- `GET /health` - Health check (public): 503 with repo, step and minutes when a repo has not synced for over 15 minutes  
 - `GET /api/pubkey` - SSH public key retrieval (public)
 - `GET /docs` - Interactive API documentation (public)
 - `GET /openapi.yaml` - OpenAPI specification (public)

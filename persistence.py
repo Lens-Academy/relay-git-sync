@@ -6,6 +6,7 @@ import glob
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -28,6 +29,7 @@ from authorship import (
     format_authors_body,
 )
 from git_config import GitConnectorConfig
+from log_redaction import redact
 from models import effective_resource_type, get_s3rn_resource_category
 from s3rn import (
     S3RN,
@@ -192,6 +194,63 @@ class SSHKeyManager:
             raise ValueError(f"Could not read public key file: {e}")
 
 
+class SyncHealth:
+    """What is stuck in each repo, and since when. Only records what the sync
+    saw; reading it runs no git, so /health answers while a repo hangs."""
+
+    STUCK_AFTER = 15 * 60
+    STEPS = ("pull", "commit", "push")
+
+    def __init__(self):
+        self.clock = time.monotonic
+        self._lock = threading.Lock()
+        self._since: Dict[str, Dict[str, float]] = {}  # repo_key -> step -> first seen
+        self._visited: Dict[str, float] = {}  # repo_key -> last start or end of a commit tick
+        self._running: Optional[str] = None
+
+    def started(self, repo_key: str):
+        with self._lock:
+            self._running = repo_key
+            self._visited[repo_key] = self.clock()
+
+    def finished(self, repo_key: str):
+        with self._lock:
+            self._running = None
+            self._visited[repo_key] = self.clock()
+
+    def failed(self, repo_key: str, step: str):
+        with self._lock:
+            self._since.setdefault(repo_key, {}).setdefault(step, self.clock())
+
+    def ok(self, repo_key: str, step: str):
+        with self._lock:
+            self._since.get(repo_key, {}).pop(step, None)
+
+    def pending(self, repo_key: str, step: str) -> bool:
+        with self._lock:
+            return step in self._since.get(repo_key, {})
+
+    def stuck(self) -> List[tuple]:
+        """(repo_key, step, seconds) for everything older than STUCK_AFTER."""
+        with self._lock:
+            now = self.clock()
+            found = []
+            for repo_key in sorted(set(self._since) | set(self._visited)):
+                since = self._since.get(repo_key, {})
+                found += [
+                    (repo_key, step, now - since[step])
+                    for step in self.STEPS
+                    if step in since and now - since[step] > self.STUCK_AFTER
+                ]
+                # The commit timer has not got round to this repo: it, or a
+                # repo before it, is hanging in a git call.
+                idle = now - self._visited.get(repo_key, now)
+                if idle > self.STUCK_AFTER:
+                    step = "sync running" if repo_key == self._running else "not checked"
+                    found.append((repo_key, step, idle))
+            return found
+
+
 class PersistenceManager:
     """Manage file-based state and git repository operations"""
 
@@ -209,6 +268,7 @@ class PersistenceManager:
         self._push_retry_backoff: Dict[str, tuple] = {}
         # Repos whose private videos were sealed on disk this run (private_content.py)
         self._sealed_repos: set = set()
+        self.health = SyncHealth()
 
         # Initialize git connector configuration first to get known hosts
         config_path = git_config_file or os.path.join(self.data_dir, "git_connectors.toml")
@@ -498,7 +558,9 @@ class PersistenceManager:
                 logger.info("  Known hosts handled by run.sh")
 
             # Perform the fetch
+            seen = self._seen_remote_head(origin)
             self._safe_git_operation(lambda: origin.fetch())
+            self._log_if_rewritten(repo_key, origin, seen)
 
         except git.exc.GitCommandError as e:
             logger.error(f"Git fetch failed for {repo_key}: {e}")
@@ -526,6 +588,32 @@ class PersistenceManager:
                     logger.error("  SSH key manager not initialized")
 
             raise
+
+    @staticmethod
+    def _seen_remote_head(origin) -> Optional[tuple]:
+        """(tracking ref, sha): where the remote branch was last seen."""
+        try:
+            branch = origin.repo.active_branch
+            ref = branch.tracking_branch() or origin.refs[branch.name]
+            return ref.name, ref.commit.hexsha
+        except Exception:
+            return None  # first fetch, or a detached HEAD
+
+    @staticmethod
+    def _log_if_rewritten(repo_key: str, origin, seen: Optional[tuple]):
+        """Log once when a fetch finds that the remote's history was rewritten."""
+        if not seen:
+            return
+        name, old = seen
+        try:
+            new = origin.repo.commit(name).hexsha
+            if new != old and not origin.repo.is_ancestor(old, new):
+                logger.warning(
+                    f"Remote history was rewritten for {repo_key}: {name} moved from "
+                    f"{old[:10]} to {new[:10]}, which does not descend from it"
+                )
+        except Exception as e:
+            logger.debug(f"Could not compare remote heads for {repo_key}: {e}")
 
     def get_folder_path_from_folder_resource(self, folder_resource: S3RemoteFolder) -> str:
         """Get the folder path within relay repository using S3RN resource"""
@@ -817,8 +905,12 @@ class PersistenceManager:
         # block the others, so errors are handled per repo. Iterate over a
         # snapshot because the worker thread can register new repos meanwhile.
         for repo_key, git_repo in list(self.git_repos.items()):
+            self.health.started(repo_key)
+            dirty = None  # unknown until git status answers
             try:
-                if git_repo.is_dirty() or git_repo.untracked_files:
+                dirty = bool(git_repo.is_dirty() or git_repo.untracked_files)
+                if dirty:
+                    self.health.failed(repo_key, "commit")  # until the commit below is made
                     # Pull latest changes before committing if remote is configured
                     if git_repo.remotes:
                         self._pull_from_remote(repo_key, git_repo)
@@ -850,6 +942,7 @@ class PersistenceManager:
                     except Exception:
                         self.authorship.restore(repo_key, entries)
                         raise
+                    self.health.ok(repo_key, "commit")
                     self.authorship.committed(entries.values())
                     # Persist the moved baselines now, so a redeploy right
                     # after this commit cannot re-credit these writers.
@@ -877,8 +970,51 @@ class PersistenceManager:
             except Exception as e:
                 logger.error(f"Error committing repository {repo_key}: {e}")
                 logger.error(f"Git commit traceback: {traceback.format_exc()}")
+                if dirty is None:
+                    self.health.failed(repo_key, "commit")
+            finally:
+                self._record_health(repo_key, git_repo, dirty)
 
         return committed_any
+
+    def _record_health(self, repo_key: str, git_repo: git.Repo, dirty: Optional[bool]):
+        """Note how a commit tick left the repo. Changes nothing in it."""
+        try:
+            if dirty is False:
+                self.health.ok(repo_key, "commit")
+            if not git_repo.remotes:
+                self.health.ok(repo_key, "pull")
+                self.health.ok(repo_key, "push")
+                return
+            # A detached HEAD is a rebase left half done: nothing can be pushed,
+            # and _has_unpushed_commits cannot tell.
+            if git_repo.head.is_detached or self._has_unpushed_commits(repo_key, git_repo):
+                self.health.failed(repo_key, "push")
+                return
+            self.health.ok(repo_key, "push")
+            # Nothing is waiting to go out, so an earlier failed pull holds nothing up
+            if not self.health.pending(repo_key, "commit"):
+                self.health.ok(repo_key, "pull")
+        except Exception as e:
+            logger.warning(f"Could not check the sync state of {repo_key}: {e}")
+            self.health.failed(repo_key, "push")
+        finally:
+            self.health.finished(repo_key)
+
+    def sync_problems(self) -> List[Dict[str, Any]]:
+        """Stuck repos for /health: repository name, step and minutes only."""
+        problems = []
+        for repo_key, step, seconds in self.health.stuck():
+            relay_id, folder_id = repo_key.split("/", 1)
+            name = folder_id
+            connector = self.git_config.get_connector_for_folder(relay_id, folder_id)
+            if connector and connector.url:
+                # Only the last path segment: never the host or credentials
+                last = re.split(r"[/:]", connector.url.rstrip("/"))[-1].removesuffix(".git")
+                if re.fullmatch(r"[A-Za-z0-9._-]+", last):
+                    name = redact(last)
+            problems.append({"repo": name, "step": step, "minutes": int(seconds // 60)})
+        return problems
 
     @staticmethod
     def _seal_and_stage(git_repo: git.Repo) -> None:
@@ -1123,6 +1259,7 @@ class PersistenceManager:
                     # No tracking branch set up yet, just fetch
                     print(f"Fetching from {origin.name} for repository {repo_key}")
                     self._safe_git_fetch_with_debug(origin, repo_key)
+                    self.health.ok(repo_key, "pull")
                     return
 
                 # Refresh remote refs first: behind/ahead below is computed
@@ -1198,13 +1335,17 @@ class PersistenceManager:
                     # Up to date or only ahead
                     print(f"Repository {repo_key} is up to date with remote")
 
+                self.health.ok(repo_key, "pull")
+
             except Exception as e:
+                self.health.failed(repo_key, "pull")
                 logger.warning(f"Error checking branch status for {repo_key}: {e}")
                 # Fallback to simple fetch
                 print(f"Fetching from {origin.name} for repository {repo_key}")
                 self._safe_git_fetch_with_debug(origin, repo_key)
 
         except Exception as e:
+            self.health.failed(repo_key, "pull")
             logger.error(f"Error pulling from remote for repository {repo_key}: {e}")
             logger.error(f"Pull traceback: {traceback.format_exc()}")
 

@@ -40,6 +40,16 @@ paths:
                     example: "healthy"
                 required:
                   - status
+        '503':
+          description: A repository has not synced for over 15 minutes
+          content:
+            application/json:
+              example:
+                status: "unhealthy"
+                problems:
+                  - repo: "notes"
+                    step: "push"
+                    minutes: 47
 
   /api/pubkey:
     get:

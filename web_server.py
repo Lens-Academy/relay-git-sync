@@ -90,7 +90,12 @@ class StarletteWebServer:
 
     @noauth
     async def health_check(self, request: Request):
-        """Health check endpoint - no authentication required"""
+        """Health check endpoint - no authentication required.
+
+        503 when a repo has been stuck or late for more than 15 minutes."""
+        problems = self.persistence_manager.sync_problems()
+        if problems:
+            return JSONResponse({"status": "unhealthy", "problems": problems}, status_code=503)
         return JSONResponse({"status": "healthy"})
 
     @noauth
@@ -247,7 +252,20 @@ class StarletteWebServer:
                                             }
                                         }
                                     },
-                                }
+                                },
+                                "503": {
+                                    "description": "A repository has not synced for over 15 minutes",
+                                    "content": {
+                                        "application/json": {
+                                            "example": {
+                                                "status": "unhealthy",
+                                                "problems": [
+                                                    {"repo": "notes", "step": "push", "minutes": 47}
+                                                ],
+                                            }
+                                        }
+                                    },
+                                },
                             },
                         }
                     },
